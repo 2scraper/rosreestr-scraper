@@ -984,6 +984,8 @@ def check_exit_advice():
     ec = lookup_flow.exit_country
     eq("country from a Scraping Browser login",
        ec("ws://u-zone-scraping_browser-country-ru-pid-7:{password}@cb.2captcha.com:9222", None), "ru")
+    eq("country from the login as the Browser API dashboard gives it (no -zone-)",
+       ec("ws://u-country-ru-pid-7:{password}@cb.2captcha.com:9222", None), "ru")
     eq("region from a 2Captcha proxy login",
        ec(None, "http://u-region-ru:{password}@ru.proxy.2captcha.com:2334"), "ru")
     eq("the endpoint wins over the proxy, as in cli",

@@ -78,7 +78,7 @@ CREDENTIAL_ALLOWED = frozenset({
 
 # A userinfo whose SECRET half is a template slot — `{password}` or `***` —
 # is documentation whatever the login half says: the vendor documents the
-# Scraping Browser login as `{login}-zone-…-pid-{profileId}`.
+# Scraping Browser login as `{login}-country-{cc}-pid-{profileId}`.
 _PLACEHOLDER_SECRET = re.compile(r"\{[A-Za-z_]+\}|\*+")
 
 

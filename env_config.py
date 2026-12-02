@@ -95,11 +95,11 @@ def is_placeholder(value):
     used to be a literal set, and the two credentialled URLs 2Captcha
     documents are written with braces in the VENDOR'S OWN DOCS —
 
-        ws://{login}-zone-scraping_browser-...:{password}@cb.2captcha.com:9222
+        ws://{login}-country-{cc}-pid-{profileId}:{password}@cb.2captcha.com:9222
         http://{user}:{password}@xx.proxy.2captcha.com:2334
 
     — so `cp .env.example .env` followed by a run connected with the literal
-    string "{login}-zone-…" as its username and got a 401: the confusing auth
+    string "{login}-country-…" as its username and got a 401: the confusing auth
     error a long way from its cause that this module exists to prevent. Any
     `{…}` left in a value therefore reads as unset, generically.
 
