@@ -35,6 +35,158 @@ python3 playwright_scraper.py --cad-number 77:01:0001044:3030
 }
 ```
 
+## Example output
+
+The full record from `sample_output.json`:
+
+```json
+{
+  "source": "lk.rosreestr.ru",
+  "scraped_at": "2026-09-29T09:29:54.048253+00:00",
+  "url": "https://lk.rosreestr.ru/eservices/real-estate-objects-online?cadNumber=77%3A01%3A0001044%3A3030",
+  "sku": "77:01:0001044:3030",
+  "title": "Москва, Тверской, ул. Тверская, д. 13, пом. III",
+  "price": 123431740.67,
+  "currency": "RUB",
+  "category": "Помещение",
+  "page": 1,
+  "position": 1,
+  "query": "77:01:0001044:3030",
+  "detail_level": "full",
+  "object_type_code": "002001003000",
+  "status": "actual",
+  "cad_quarter": "77:01:0001044",
+  "area": 479.8,
+  "area_unit": "кв.м",
+  "main_characteristics": [
+    {
+      "type": "Площадь",
+      "value": 479.8,
+      "unit": "кв.м"
+    }
+  ],
+  "region": "Москва",
+  "reg_date": "2013-03-22",
+  "cancel_date": null,
+  "cad_cost_determination_date": "2025-01-01",
+  "cad_cost_registration_date": "2025-12-13",
+  "info_update_date": "2025-12-13",
+  "land_category": null,
+  "permitted_use": null,
+  "purpose": "Нежилое",
+  "floors": null,
+  "underground_floors": null,
+  "level_floor": "5",
+  "wall_material": null,
+  "year_built": null,
+  "year_commissioned": null,
+  "ownership_type": null,
+  "parent_cad_number": null,
+  "child_cad_numbers": null,
+  "old_numbers": [
+    {
+      "type": "Инвентарный номер",
+      "number": "III"
+    }
+  ],
+  "rights": null,
+  "encumbrances": null,
+  "list_kind": null,
+  "status_code": "1"
+}
+```
+
+Full sample: [sample_output.json](sample_output.json) · 5 rows (one full record and four address-search lines), 41 columns, collected 2026-09-29 over a Russian exit. `rights` and `encumbrances` carry only numbers, dates and types: the public service does not show who holds them.
+
+## Requirements and access
+
+| | |
+|---|---|
+| Runtime | Python 3.9 or newer; Playwright with its Chromium (primary) or pyppeteer; Selenium only through an IP-allowlisted Russian exit; the Scraper API client for the address search and dictionaries — one engine per virtualenv |
+| Coverage | Rosreestr's online reference service (lk.rosreestr.ru): a full record by cadastral number — cadastral value, object type, area, status, registration and valuation dates, floor, purpose, permitted use, rights and encumbrances — or every object at an address as list lines, plus the site's code dictionaries. All nine object kinds. See [Coverage and limitations](#coverage-and-limitations) |
+| Required for the documented scenario | **A Russian exit**: a 2Captcha Scraping Browser API profile with `country-ru` in `ROSREESTR_CDP_ENDPOINT`, or a 2Captcha proxy with a `-region-ru` login (`--local`). The service answers only Russian addresses: every host timed out from a Belgian exit (2026-09-29) and from a Hetzner server (2026-12-02) |
+| Required for a full record | **A 2Captcha key** (`TWOCAPTCHA_KEY`): every full record costs one image captcha, $0.001 per solve as measured; the Scraping Browser's own auto-solve has not answered this captcha |
+| Free on a Russian exit | The address search and the dictionaries: no captcha, no key |
+| Optional: 2Captcha Scraper API | `scraper_api_client.py`: the address search and dictionaries with no browser, routed through your Scraping Browser profile; it cannot fetch full records |
+| Optional: fingerprint | `--fingerprint` for a local browser; not measured on this site |
+| Not needed | A Gosuslugi (ESIA) account |
+| Measured | 2026-09-29, thirteen engine runs over a Russian exit; the canary over a `country-ru` profile, green on 2026-12-02 at commit `621ae4b`. See [Verification](#verification) |
+
+## Quick start
+
+```bash
+git clone https://github.com/2scraper/rosreestr-scraper.git
+cd rosreestr-scraper
+python3 -m venv venv && . venv/bin/activate
+pip install --require-hashes -r requirements-playwright.lock
+python -m playwright install chromium
+cp .env.example .env    # ROSREESTR_CDP_ENDPOINT (country-ru) and TWOCAPTCHA_KEY
+
+python3 playwright_scraper.py --cad-number 77:01:0001044:3030
+```
+
+One full record, one image captcha. The free half needs only the Russian
+exit: `--mode address --address "Москва, ул. Тверская, д. 13"`.
+
+It writes three files to the current directory (`--out` names them,
+default `rosreestr_objects`):
+
+* `rosreestr_objects.json` and `rosreestr_objects.csv` — one row per object;
+* `rosreestr_objects.meta.json` — status, the queries not found or failed,
+  `captcha_solves`, `captcha_cost` and `captcha_rejected`.
+
+If the run does not end with exit 0:
+
+* **exit 3, blocked** — the site kept refusing the captcha answers
+  (`--captcha-attempts`, 3 by default), or refused the request.
+* **exit 4, nothing found** — every query answered "no such object".
+* **exit 5 or 6, not obtained or partial** — 5: nothing obtained: no
+  Russian exit (the page never loads), a dead proxy, the browser never
+  started, no 2Captcha key or `--max-solves` already spent; 6: some
+  queries answered and some failed (`queries_failed`). See
+  [Exit codes](#exit-codes).
+
+Setup, `.env` and exit codes for the whole family:
+[How to run the 2scraper scrapers](https://2captcha.com/h/how-to-run-2scraper-open-source-scrapers).
+
+## Coverage and limitations
+
+- **A Russian exit is required**, for the free half too.
+- **The address search returns at most 100 lines**, not always the same
+  100; such queries are listed in `address_capped`. Narrow the address.
+- **The address search ignores the object kind**; `--list-kind` filters
+  after the site chose its 100.
+- **Some captcha answers are refused** by the site (3 of 16 on
+  2026-09-29); `--captcha-attempts` retries with a fresh image.
+- **Not implemented**: the search by restriction-of-right number, by
+  previously assigned number and by right number.
+- **Not collected, on purpose**: the cadastral engineer's name, phone and
+  certificate number, and who holds a right.
+
+See [Traps that look like bugs](#traps-that-look-like-bugs).
+
+## Examples
+
+- [Rosreestr scraper on 2scraper.com](https://2scraper.com/scrapers/rosreestr-scraper/) — what it collects, requirements and related scrapers on one page.
+- [How to run the 2scraper scrapers: setup, proxies, exit codes and access modes](https://2captcha.com/h/how-to-run-2scraper-open-source-scrapers) — installation, `.env`, `.meta.json` for the whole family.
+<!-- guide link when published -->
+
+Commands for a file of numbers, an address with `--details`, the
+dictionaries and a captcha scan are under [Usage](#usage); a watchlist with
+`diff_runs.py` is under [Monitoring](#monitoring).
+
+## Verification
+
+| Date, commit | Check | Conditions | Result |
+|---|---|---|---|
+| 2026-12-02, `621ae4b` | Quick start install | a fresh virtualenv, Python 3.13, `pip install --require-hashes -r requirements-playwright.lock` (Playwright 1.63.0) | installs; every flag in the Quick start commands is in `--help` |
+| 2026-12-02, `621ae4b` | Quick start over a Russian exit | — | not re-run in this pass: it needs a paid `country-ru` profile and a paid solve; the canary below ran the same lookup |
+| 2026-12-02, `621ae4b` | The free address search with no Russian exit | a Hetzner datacentre address, `--local`, no `.env` | the service page did not load within 60 s: **exit 5**, nothing written, and the log names the Russian exit it needs |
+| 2026-12-02, `621ae4b` | Offline suite | `smoke_test.py` and `.github/ci_checks.py --all`, core requirements only | passed |
+| 2026-12-02, `621ae4b` | [Canary](https://github.com/2scraper/rosreestr-scraper/actions/workflows/canary.yml), run by hand | a GitHub runner over a `country-ru` Scraping Browser profile | **green**: the address search 100 lines and 5 of 5 dictionaries with no captcha; the full record of `77:01:0001044:3030` (123,431,740.67 RUB) after 3 image solves, 2 of them refused by the site |
+| 2026-10-26 to 2026-11-30 | Canary, weekly | the same, needing the `ROSREESTR_CDP_ENDPOINT` and `TWOCAPTCHA_KEY` secrets | red: neither job could connect to the stored endpoint (`deny_no_user` on the last three), so those runs tested nothing. Both secrets were renewed on 2026-12-02 |
+| 2026-09-29 | Thirteen engine runs | a Russian exit: the Scraping Browser and a residential proxy | every one exit 0; 9 paid solves, 1 refused. See [What was measured](#what-was-measured-2026-09-29) |
+
 ## Two things to know first
 
 **1. The service answers only Russian addresses.** From a Belgian exit on
@@ -328,9 +480,66 @@ cadastral engineer's personal data is deliberately not collected.
 
 MIT licence.
 
-## Guides
+## FAQ
 
-- [How to run the 2scraper scrapers: setup, proxies, exit codes and access modes](https://2captcha.com/h/how-to-run-2scraper-open-source-scrapers) — installation, `.env`, `.meta.json` for the whole family.
+### Does Rosreestr have a public API?
+
+This repository does not use one. It reads the online reference service at
+lk.rosreestr.ru the way its own page does: the address search and the
+dictionaries answer the page's own requests with no captcha, and a full
+record is requested after the page's image captcha is answered. No
+Gosuslugi (ESIA) login is used.
+
+### Is there a Rosreestr scraper API?
+
+No hosted API: this is a command-line tool you run yourself, and one command
+writes the rows to JSON or CSV with a `.meta.json` file beside them that
+records whether the run completed. To run it on a schedule, put the
+[Quick start](#quick-start) command in cron or a CI job.
+
+### Is it legal to scrape lk.rosreestr.ru?
+
+This is not legal advice. Reading a public government reference service is
+permitted in many jurisdictions, but the service's terms, the volume you
+send and data-protection law differ between countries, and addresses and
+rights can relate to people. The tool does not collect the cadastral
+engineer's personal data or who holds a right. Keep the request rate low and
+do not collect personal data without a lawful basis.
+
+### Why does Rosreestr block headless browsers or datacenter IPs?
+
+It does not answer outside Russia at all, whatever the client: from a
+Belgian exit on 2026-09-29 every host timed out at the TCP connect, with no
+refusal page, and a Hetzner server got the same on 2026-12-02. From a
+Russian exit it serves headless browsers; what it asks for is an image
+captcha on every full record, which the site checks itself.
+
+### How do I run the Rosreestr scraper on a server?
+
+Put a `country-ru` Scraping Browser API endpoint in `ROSREESTR_CDP_ENDPOINT`
+and a key in `TWOCAPTCHA_KEY` in `.env`, then run the
+[Quick start](#quick-start) command: the browser runs remotely, so no display
+is needed. Cap paid solves with `--max-solves`. A profile allows one live
+connection, so give a scheduled job its own. Branch on the exit code and on
+`status` in the `.meta.json`.
+
+### What fields does the scraper return?
+
+41 columns per object, in the same order in JSON and CSV: `sku` (the
+cadastral number), `title` (the address), `price` (the cadastral value) and
+`currency`, `category`, `status`, `area`, `region`, the registration and
+valuation dates, `land_category`, `permitted_use`, `purpose`, floors, year
+built, parent and child numbers, `rights` and `encumbrances`, and
+`detail_level` (`full` or an address-search `list` line). See
+[Output](#output).
+
+### How often does it break when lk.rosreestr.ru changes?
+
+A weekly canary runs the free address search and dictionaries and one full
+record over a `country-ru` profile. It was red from 2026-10-26 to
+2026-11-30 because its stored credentials no longer connected, and green
+again on 2026-12-02 once they were renewed. Fixes are recorded in
+[CHANGELOG.md](CHANGELOG.md).
 
 ## Related scrapers
 
