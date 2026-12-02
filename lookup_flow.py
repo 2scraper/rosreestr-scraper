@@ -94,12 +94,20 @@ class Budget:
     """
     limit: int
     spent: int = 0
+    # Tasks 2Captcha refused to create (bad key, zero balance): nothing was
+    # charged, so the place each one took is given back.
+    refused: int = 0
 
     def take(self) -> bool:
         if self.spent >= self.limit:
             return False
         self.spent += 1
         return True
+
+    def give_back(self) -> None:
+        """Return the place taken for a task 2Captcha refused to create."""
+        self.spent -= 1
+        self.refused += 1
 
 
 @dataclass
@@ -253,9 +261,15 @@ def _solve_paid(session, args, solver: Solver, budget: Budget,
     try:
         sol = solver.solve_image(solver.api_key, image)
     except captcha_solver.ImageTaskNotCreated as e:
-        # Refused before a task existed: no charge, so no solve is counted.
-        logger.warning("2Captcha did not accept the task: %s", e)
-        return CaptchaState(), "captcha_solver_error"
+        # Refused before a task existed: no charge, so neither a solve nor a
+        # place in --max-solves is spent. Measured 2026-12-02: a stale key
+        # was refused three times and the run reported "Paid captcha solves
+        # this run: 3" with its whole cap used up.
+        budget.give_back()
+        outcome.captcha_refused += 1
+        logger.warning("2Captcha did not accept the task (not charged, not "
+                       "counted against --max-solves): %s", e)
+        return CaptchaState(), "captcha_task_refused"
     except (RuntimeError, TimeoutError) as e:
         outcome.captcha_solves += 1      # a task was created
         logger.warning("2Captcha could not read the image: %s", e)
@@ -301,9 +315,12 @@ def _get_captcha(session, args, solver: Solver, budget: Budget,
         if state.ready:
             return state, None
         # A solver error (no slot, unsolvable) is transient: the next attempt,
-        # on a fresh image, may well succeed. Only a missing key or an empty
-        # budget ends the attempts.
-        if reason in ("captcha_no_key", "captcha_budget_exhausted"):
+        # on a fresh image, may well succeed. A missing key, an empty budget
+        # or a task 2Captcha refused to create ends the attempts — the last
+        # costs nothing and counts nothing, so it would otherwise repeat
+        # without bound.
+        if reason in ("captcha_no_key", "captcha_budget_exhausted",
+                      "captcha_task_refused"):
             break
     return CaptchaState(), reason or "captcha_attempts_exhausted"
 

@@ -6,6 +6,10 @@ behaviour change in one is announced at the top of its notes.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A task 2Captcha refused to create is no longer counted as a paid solve or against `--max-solves`.** With a stale key, 2Captcha refused three image tasks (`ERROR_KEY_DOES_NOT_EXIST`, 2026-12-02); none was created or charged, yet the log said "Paid captcha solves this run: 3" and the cap was used up. Now each refusal gives its place back, ends that number's attempts (it would otherwise repeat at no cost), is logged on its own line, and is recorded in `.meta.json` as `captcha_tasks_refused`; `captcha_solves` and the log's paid-solve count are tasks 2Captcha created.
+
 ### Changed
 
 - Docs: `.env.example`, the README's `.env` table and the placeholder notes in `env_config.py` and `.github/ci_checks.py` show the Browser API endpoint as the dashboard gives it, `ws://{login}-country-ru-pid-{profileId}:{password}@cb.2captcha.com:9222`, without a `-zone-` segment. Nothing in the code required that segment; a check now pins that the exit country is read from the dashboard's form too.
