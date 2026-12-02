@@ -246,7 +246,7 @@ python3 env_config.py   # says what was picked up, never the values
 | Variable | What |
 |---|---|
 | `TWOCAPTCHA_KEY` | 2Captcha API key — pays for the image captchas (and the Scraper API) |
-| `ROSREESTR_CDP_ENDPOINT` | `ws://{login}-zone-scraping_browser-country-ru-pid-{profileId}:{password}@cb.2captcha.com:9222` |
+| `ROSREESTR_CDP_ENDPOINT` | `ws://{login}-country-ru-pid-{profileId}:{password}@cb.2captcha.com:9222`, as the Browser API dashboard gives it |
 | `ROSREESTR_PROXY` | `http://{user}:{password}@ru.proxy.2captcha.com:2334` with a `-region-ru` login |
 | `ROSREESTR_URL` | the service page; leave the default |
 
