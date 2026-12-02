@@ -350,6 +350,11 @@ def run(args, open_session: Callable, engine: str) -> int:
     finally:
         logger.info("Paid captcha solves this run: %d (cap %d). %.0fs.",
                     budget.spent, budget.limit, time.monotonic() - started)
+        if budget.refused:
+            logger.warning("2Captcha refused %d image task(s) this run: none "
+                           "was created or charged, and none counted against "
+                           "the cap. Check TWOCAPTCHA_KEY and the balance.",
+                           budget.refused)
         # Whichever session is live now; a rotation already closed the rest.
         if holder[0] is not None:
             try:

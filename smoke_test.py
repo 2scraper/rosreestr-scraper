@@ -915,6 +915,32 @@ def check_audit_2026_09_29():
                       "--captcha-attempts", "2"], site2, NoTask())
     eq("createTask refusals are not counted as paid solves", m["captcha_solves"], 0)
 
+    # A refused task does not use up --max-solves, is reported apart, and is
+    # not retried in a loop. Measured 2026-12-02: a stale key, three
+    # refusals, "Paid captcha solves this run: 3" and the cap spent.
+    refusing = NoTask()
+    budget_seen = {}
+    real_budget = lookup_flow.Budget
+
+    class SeenBudget(real_budget):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            budget_seen["b"] = self
+    lookup_flow.Budget = SeenBudget
+    try:
+        # An address search with --details on two objects: the list lines
+        # are written whatever the captcha does, so the sidecar exists.
+        rc, m = run_fake(["--mode", "address", "--address", "A", "--details",
+                          "--max-objects", "2", "--captcha-attempts", "3",
+                          "--max-solves", "3"], FakeSite(), refusing)
+    finally:
+        lookup_flow.Budget = real_budget
+    eq("refused tasks: none counted as a solve, both reported apart",
+       (m["captcha_solves"], m.get("captcha_tasks_refused")), (0, 2))
+    eq("one refused task per object, not a retry loop: the second object still had its attempt",
+       refusing.calls, 2)
+    eq("the cap is untouched by refusals", budget_seen["b"].spent, 0)
+
     class Costed(FakeSolver):
         def solve_image(self, key, image):
             sol_ = super().solve_image(key, image)

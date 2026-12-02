@@ -260,6 +260,8 @@ class QueryOutcome:
     # charged for it. The price is `captcha_cost`, as 2Captcha reports it.
     captcha_solves: int = 0
     captcha_cost: float = 0.0
+    # Image tasks 2Captcha REFUSED to create: not charged, not solves.
+    captcha_refused: int = 0
     # Elements/lines in the site's answer that were not the contract's shape
     # (no cadNumber / cadnum): kept out of the rows, and counted here.
     malformed: int = 0
@@ -356,6 +358,9 @@ def run_meta(*, status: str, stop_reason: str, mode: str, engine: str,
         # at the address.
         "address_capped": [o.index for o in outcomes if o.capped],
         "captcha_solves": sum(o.captcha_solves for o in outcomes),
+        # Tasks 2Captcha refused to create (bad key, zero balance): nothing
+        # was charged, and none of them used up --max-solves.
+        "captcha_tasks_refused": sum(o.captcha_refused for o in outcomes),
         # Summed from getTaskResult's own `cost` field for solved tasks — the
         # figure 2Captcha states, not an estimate made here.
         "captcha_cost": round(sum(o.captcha_cost for o in outcomes), 6),
