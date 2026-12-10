@@ -22,7 +22,9 @@ The session contract (all engines implement exactly this):
     html() -> str
     net_entries() -> list[dict]              window.__rrNet (see rosreestr_api)
     captcha_value() -> str
-    captcha_image() -> bytes                 the <img> as the page shows it
+    captcha_image_info() -> {src, ready}     which image is SHOWN, and loaded?
+    captcha_image() -> bytes                 that image's own bytes (a
+                                             screenshot only as a fallback)
     set_captcha(text)                        type into #captcha ("" clears it)
     refresh_captcha()                        click "Обновить картинку"
     set_query(text)                          type into #query
@@ -78,6 +80,9 @@ SEARCH_TIMEOUT = 25.0
 # How long to wait for the page to fetch its NEXT image after a lookup (it
 # does so by itself, measured on every search on 2026-09-29).
 NEW_IMAGE_TIMEOUT = 6.0
+# How long the image on screen may take to become a NEW, fully loaded one
+# before a paid attempt gives up on it (it is never sent half-loaded).
+IMAGE_READY_TIMEOUT = 10.0
 # How long --mode scan keeps looking at a page before saying "no captcha".
 SCAN_SETTLE = 10.0
 # How long after a solve before the page is re-read to see if the challenge left.
@@ -187,24 +192,49 @@ def _check_status(session, since: int, text: Optional[str] = None) -> Optional[i
         session.wait(0.25)
 
 
-def _await_fresh_image(session) -> None:
-    """After a lookup the page fetches its next image by itself. Wait for it,
-    so the image read next is the live one and not the one just spent.
+def _identifies_image(src: Optional[str]) -> bool:
+    """A src that names ONE image: blob:/data: (the real page's blob: URL is
+    new for every image). A plain URL may stay the same across images, so
+    only readiness is checked for one of those."""
+    return bool(src) and src.startswith(("blob:", "data:"))
 
-    Measured from the CLICK, not from the lookup's answer: the new image can
-    finish loading before the answer does, so "an image after the answer"
-    missed it on every query of the first live run and asked for a second
-    one each time.
+
+def _await_image_ready(session, spent: Optional[str], timeout: float) -> Optional[str]:
+    """The src of the image on screen once it is fully loaded AND is not
+    `spent` (the last one an answer was bought or used for); None on timeout.
+
+    The network hook sees captcha.png when the XHR ends; the page sets
+    img.src after that and the browser decodes it later still. Reading on
+    the network event sent 2Captcha the previous, spent image (the site
+    refused a correct answer to it on every number after the first) or,
+    on a page still loading, the broken-image icon (manual audit,
+    2026-12-07).
     """
-    clicked = getattr(session, "_rr_clicked_at", None)
-    if clicked is None:
+    deadline = _clock() + timeout
+    while True:
+        info = session.captcha_image_info() or {}
+        src = info.get("src")
+        if info.get("ready") and src is not None and not (
+                _identifies_image(src) and src == spent):
+            return src
+        if _clock() >= deadline:
+            return None
+        session.wait(0.25)
+
+
+def _await_fresh_image(session) -> None:
+    """After a lookup the page fetches its next image by itself. Wait until
+    it is ON SCREEN, so the image read next is the live one and not the one
+    just spent; ask for one if it never comes."""
+    spent = getattr(session, "_rr_spent_src", None)
+    if spent is None:
         return
-    if _wait_for(session, clicked, "captcha_image", NEW_IMAGE_TIMEOUT) is None:
-        logger.info("The page did not load a new captcha after the last lookup; "
+    if _await_image_ready(session, spent, NEW_IMAGE_TIMEOUT) is None:
+        logger.info("The page did not show a new captcha after the last lookup; "
                     "asking for one.")
         since = _last_n(session)
         session.refresh_captcha()
-        _wait_for(session, since, "captcha_image", NEW_IMAGE_TIMEOUT)
+        _await_image_settle(session, since)
 
 
 def _try_autosolve(session, args, outcome: QueryOutcome) -> CaptchaState:
@@ -252,12 +282,29 @@ def _solve_paid(session, args, solver: Solver, budget: Budget,
         since = _last_n(session)
         session.refresh_captcha()
         _await_image_settle(session, since)
+    spent = getattr(session, "_rr_spent_src", None)
+    src = _await_image_ready(session, spent, IMAGE_READY_TIMEOUT)
+    if src is None:
+        # Never pay for an image that is still loading, or for one already
+        # paid for: ask for another first (free), and give up on this
+        # attempt — unpaid — if none shows.
+        logger.info("No new, loaded captcha image on the page; asking for another.")
+        since = _last_n(session)
+        session.refresh_captcha()
+        _await_image_settle(session, since)
+        src = _await_image_ready(session, spent, IMAGE_READY_TIMEOUT)
+    if src is None:
+        logger.warning("The page showed no new, fully loaded captcha image; "
+                       "not paying for a stale or broken one.")
+        return CaptchaState(), "captcha_image_not_loaded"
     session.set_captcha("")
     image = session.captcha_image()
     # Taken HERE, once the image is in hand and the next call is the paid
     # one — so the counter is the bill, not the number of attempts made.
     if not budget.take():
         return CaptchaState(), "captcha_budget_exhausted"
+    # This image is now paid for: no later attempt may send it again.
+    session._rr_spent_src = src
     try:
         sol = solver.solve_image(solver.api_key, image)
     except captcha_solver.ImageTaskNotCreated as e:
@@ -306,7 +353,9 @@ def _get_captcha(session, args, solver: Solver, budget: Budget,
         if state.ready:
             return state, None
     reason, made = None, 0
-    while outcome.captcha_solves < args.captcha_attempts:
+    # `made` bounds the attempts that cost nothing (no image loaded): they
+    # do not raise captcha_solves, and would otherwise loop for ever.
+    while outcome.captcha_solves < args.captcha_attempts and made <= args.captcha_attempts:
         # A fresh image for every paid attempt after this call's first; the
         # round itself already started from a fresh one.
         state, reason = _solve_paid(session, args, solver, budget, outcome,
@@ -393,6 +442,10 @@ def lookup_one(session, args, solver: Solver, budget: Budget, index: int,
             session.wait(0.5)
         since = _last_n(session)
         session._rr_clicked_at = since
+        # Whatever happens next, the image on screen now has had its answer
+        # used: the next query (or round) waits for a different one.
+        session._rr_spent_src = (session.captcha_image_info() or {}).get("src") \
+            or getattr(session, "_rr_spent_src", None)
         if not _click(session):
             outcome.reason = "lookup_click_failed"
             continue
@@ -437,16 +490,38 @@ def _between(session, args):
         session.wait(args.delay)
 
 
+def repeat_of(prev: QueryOutcome, index: int, query: str) -> QueryOutcome:
+    """The outcome of a number already looked up this run, at its own input
+    position: the first lookup's verdict, no records of its own (the rows
+    are the first one's), and nothing spent."""
+    logger.info("query %d %s: the same number as query %d — not looked up "
+                "(or paid for) again.", index, query, prev.index)
+    return QueryOutcome(index=index, query=query, answered=prev.answered,
+                        reason=prev.reason, blocked=prev.blocked, found=prev.found)
+
+
 def run_cadastral(session, args, solver: Solver, budget: Budget,
                   queries: List[str], start_index: int = 1,
                   deadline_reached: Callable[[], bool] = lambda: False
                   ) -> Tuple[List[QueryOutcome], str]:
-    """Look up every number in order. Returns (outcomes, stop_reason)."""
+    """Look up every number in order. Returns (outcomes, stop_reason).
+
+    A number given twice is looked up once: the repeat keeps its own input
+    position (queries_failed / queries_not_found stay by position) and
+    takes the first lookup's verdict, without a second paid solve. Each
+    repeat cost a solve before (manual audit, 2026-12-06).
+    """
     outcomes: List[QueryOutcome] = []
+    first: dict = {}
     for offset, q in enumerate(queries):
         if deadline_reached():
             return outcomes, "interrupted"
+        key = ra.normalise_cad_number(q)
+        if key in first:
+            outcomes.append(repeat_of(first[key], start_index + offset, q))
+            continue
         o = QueryOutcome(index=start_index + offset, query=q)
+        first[key] = o
         try:
             lookup_one(session, args, solver, budget, start_index + offset, q, outcome=o)
         except Exception as e:  # noqa: BLE001 — a driver error on ONE query
@@ -556,7 +631,8 @@ def run_address(session, args, index: int, address: str) -> Tuple[QueryOutcome, 
 
 
 def exit_country(cdp_endpoint: Optional[str], proxy_url: Optional[str]) -> Optional[str]:
-    """The exit country this run's own credentials ask for, or None.
+    """The exit country this run's own credentials ASK for, or None — a
+    request read from the login, not a measurement of the exit.
 
     Read from the LOGIN only — `country-xx` in a Scraping Browser endpoint,
     `-region-xx` in a 2Captcha proxy login — never from the password, which is
@@ -574,10 +650,9 @@ def exit_country(cdp_endpoint: Optional[str], proxy_url: Optional[str]) -> Optio
 def open_or_explain(session, country: Optional[str] = None) -> Optional[str]:
     """Open the service. Returns None, or the stop_reason if it never came up.
 
-    `country` is exit_country()'s answer, and only changes the advice: a
-    timeout through an exit that is ALREADY Russian is that exit failing, not
-    the address being foreign, and "use a Russian exit" would send the reader
-    to change a setting that is already right."""
+    `country` is exit_country()'s answer, and only changes the advice: with
+    a Russian exit already ASKED for, "ask for a Russian exit" would send the
+    reader to change a setting that is already set."""
     try:
         status, html = session.open_service()
     except Exception as e:  # noqa: BLE001 — engines raise their driver's types
@@ -585,12 +660,19 @@ def open_or_explain(session, country: Optional[str] = None) -> Optional[str]:
         text = redact_secret_patterns(str(e))
         logger.error("The service page did not load: %s", text[:400])
         if country == "ru":
-            logger.error("This run's exit is already Russian, and lk.rosreestr.ru still did "
-                         "not answer through it: the exit is failing, not the address being "
-                         "foreign. Measured 2026-09-29: the Scraping Browser's country-ru exit "
+            # Read from the credentials, not from the exit: nothing here
+            # checks where the traffic actually leaves. A country-ru
+            # profile was seen leaving from the US (manual audit,
+            # 2026-12-10), so the advice must not claim the exit IS Russian.
+            logger.error("This run's credentials ask for a Russian exit, and lk.rosreestr.ru "
+                         "still did not answer through it. Either that exit is failing, or "
+                         "it is not actually in Russia — the country in a login is a "
+                         "request, and this run does not check where traffic leaves. "
+                         "Measured 2026-09-29: the Scraping Browser's country-ru exit "
                          "timed out on the site while a 2Captcha -region-ru proxy reached it "
-                         "two minutes later. Retry later, or switch transport "
-                         "(--local with ROSREESTR_PROXY, or the other way round).")
+                         "two minutes later. Retry later, check the exit's real country, or "
+                         "switch transport (--local with ROSREESTR_PROXY, or the other way "
+                         "round).")
         else:
             logger.error("lk.rosreestr.ru does not answer from outside Russia (every "
                          "host timed out at the TCP connect from a Belgian exit, "
@@ -623,15 +705,31 @@ def read_queries(args) -> List[str]:
     return out
 
 
-def fetch_dictionaries(session) -> dict:
-    """{NAME: {code: label}} for every dictionary the page loads."""
+def fetch_dictionaries(session, args=None) -> dict:
+    """{NAME: {code: label}} for every dictionary the page loads.
+
+    Each one gets the --retries / --retry-delay rounds an address search
+    gets, and --delay between dictionaries. One attempt each lost 1-3 of
+    the 5 through the Scraper API, whose back-to-back tasks on one
+    Scraping Browser profile were refused while the previous task still
+    held it (manual audit, 2026-12-10)."""
+    retries = getattr(args, "retries", 0) or 0
+    retry_delay = getattr(args, "retry_delay", 0) or 0
+    delay = getattr(args, "delay", 0) or 0
     out = {}
-    for name in ra.DICTIONARIES:
-        status, body = _fetch(session, ra.dictionary_url(name))
-        if status == 200 and body:
-            out[name] = ra.parse_dictionary(body)
-        else:
-            logger.warning("dictionary %s answered %s", name, status)
+    for i, name in enumerate(ra.DICTIONARIES):
+        if i and delay > 0:
+            session.wait(delay)
+        status = None
+        for round_ in range(retries + 1):
+            if round_:
+                session.wait(retry_delay)
+            status, body = _fetch(session, ra.dictionary_url(name))
+            if status == 200 and body:
+                out[name] = ra.parse_dictionary(body)
+                break
+            logger.warning("dictionary %s answered %s%s", name, status,
+                           " — retrying" if round_ < retries else "")
     return out
 
 

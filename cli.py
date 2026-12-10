@@ -51,12 +51,15 @@ MODES = ("cadastral", "address", "dictionaries", "scan")
 # Pages of the site the brief names ("registration, the feedback form and
 # so on"), taken from the service page's own navigation on 2026-09-29, plus
 # the service page itself. --scan-url adds more.
+#
+# rosreestr.gov.ru's eservices/, feedback/faq/ and contacts/reg/ pages were
+# here too, and never once loaded: that host's certificate chains to the
+# Russian Trusted Root CA, which Chrome does not trust, so every scan spent
+# time on three net::ERR_CERT_AUTHORITY_INVALID errors (manual audit,
+# 2026-12-07). Pass one with --scan-url to see that for yourself.
 SCAN_URLS = (
     ra.PAGE_URL,
     "https://lk.rosreestr.ru/login",
-    "https://rosreestr.gov.ru/eservices/",
-    "https://rosreestr.gov.ru/feedback/faq/",
-    "https://rosreestr.gov.ru/contacts/reg/",
 )
 
 
@@ -112,7 +115,7 @@ def build_parser(engine: str, doc: str) -> argparse.ArgumentParser:
     what.add_argument("--details", action="store_true",
                       help="--mode address: also fetch the full record of each "
                            "object found (one captcha each)")
-    what.add_argument("--max-objects", type=positive_int, default=20,
+    what.add_argument("--max-objects", type=positive_int, default=None,
                       help="--mode address --details: full records per address "
                            "(default 20). The list itself is always complete")
     what.add_argument("--scan-url", action="append", metavar="URL",
@@ -137,7 +140,10 @@ def build_parser(engine: str, doc: str) -> argparse.ArgumentParser:
     pace.add_argument("--retry-delay", type=non_negative_float, default=5.0)
 
     cap = p.add_argument_group("captcha")
-    cap.add_argument("--twocaptcha-key", help="2Captcha API key (prefer TWOCAPTCHA_KEY in .env)")
+    cap.add_argument("--twocaptcha-key",
+                     help="2Captcha API key (prefer TWOCAPTCHA_KEY in .env). An empty "
+                          "value (--twocaptcha-key \"\") means no key for this run, "
+                          "whatever TWOCAPTCHA_KEY holds")
     cap.add_argument("--solve-captcha", choices=("auto", "never"), default="auto",
                      help="'never' refuses to pay for a solve (lookups then need "
                           "the Scraping Browser's auto-solve)")
@@ -155,11 +161,13 @@ def build_parser(engine: str, doc: str) -> argparse.ArgumentParser:
 
     net = p.add_argument_group("browser, proxies and identity")
     net.add_argument("--cdp-endpoint",
-                     help="Scraping Browser API endpoint (prefer ROSREESTR_CDP_ENDPOINT in .env)")
+                     help="Scraping Browser API endpoint (prefer ROSREESTR_CDP_ENDPOINT in "
+                          ".env); an empty value ignores ROSREESTR_CDP_ENDPOINT for this run")
     net.add_argument("--local", action="store_true",
                      help="launch a local browser (with ROSREESTR_PROXY) even when "
                           "ROSREESTR_CDP_ENDPOINT is set")
-    net.add_argument("--proxy", help="one proxy URL (prefer ROSREESTR_PROXY in .env)")
+    net.add_argument("--proxy", help="one proxy URL (prefer ROSREESTR_PROXY in .env); an "
+                                     "empty value ignores ROSREESTR_PROXY for this run")
     net.add_argument("--proxy-file", help="a file of proxy URLs, one per line")
     net.add_argument("--proxy-rotate", choices=("per-run", "per-page"), default="per-run",
                      help="per-page = a fresh browser on the next exit for every cadastral "
@@ -178,6 +186,40 @@ def build_parser(engine: str, doc: str) -> argparse.ArgumentParser:
     return p
 
 
+def _unwritable(path: str, is_dir: bool = False) -> Optional[str]:
+    """Why `path` (an output prefix, or a directory) cannot be written, or None.
+
+    Checked before a browser starts: the writer creates missing directories
+    itself, so the nearest EXISTING one must take a new entry. Found the hard
+    way: --out under a read-only path ran the lookup, paid for its captcha
+    and then died on the write with a traceback (manual audit, 2026-12-06).
+    """
+    target = os.path.abspath(path)
+    probe = target if is_dir else os.path.dirname(target)
+    while not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    if not os.path.isdir(probe):
+        return f"{probe} is not a directory"
+    if not os.access(probe, os.W_OK | os.X_OK):
+        return f"{probe} is not writable"
+    return None
+
+
+# Flags each mode reads. Any other mode would ignore them, so typing one there
+# is refused (exit 2) instead of silently dropped (manual audit, 2026-12-06).
+_MODE_FLAGS = (
+    ("cad_number", "--cad-number", ("cadastral",)),
+    ("input", "--input", ("cadastral",)),
+    ("address", "--address", ("address",)),
+    ("list_kind", "--list-kind", ("address",)),
+    ("details", "--details", ("address",)),
+    ("scan_url", "--scan-url", ("scan",)),
+)
+
+
 def parse_args(engine: str, doc: str, argv=None, supports_cdp: bool = True):
     parser = build_parser(engine, doc)
     args = parser.parse_args(argv)
@@ -189,8 +231,39 @@ def parse_args(engine: str, doc: str, argv=None, supports_cdp: bool = True):
     # kind of run), and must not make every run a usage error.
     typed_cdp = bool(args.cdp_endpoint)
     typed_proxy = bool(args.proxy or args.proxy_file)
-    env_config.apply(args)
+    # A credential flag typed EMPTY is an explicit "none for this run": the
+    # command line outranks the environment, and "" used to read as "not
+    # given" and pick TWOCAPTCHA_KEY up anyway (manual audit, 2026-12-06).
+    cleared = {dest for dest in ("twocaptcha_key", "cdp_endpoint", "proxy")
+               if getattr(args, dest) == ""}
+    env_config.apply(args, keys={k: d for k, d in env_config.ENV_KEYS.items()
+                                 if d not in cleared})
+    for dest in sorted(cleared):
+        setattr(args, dest, None)
+        logger.info("--%s \"\": none for this run; the environment's value is ignored.",
+                    dest.replace("_", "-"))
     args.url = args.url or ra.PAGE_URL
+    from urllib.parse import urlsplit
+    parts = urlsplit(args.url)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        parser.error(f"--url must be an http(s) URL, got {args.url!r}")
+    for dest, flag, modes in _MODE_FLAGS:
+        if getattr(args, dest) and args.mode not in modes:
+            parser.error(f"{flag} is for --mode {' / '.join(modes)}; this run is "
+                         f"--mode {args.mode}, which would ignore it.")
+    if args.max_objects is not None and not (args.mode == "address" and args.details):
+        parser.error("--max-objects is for --mode address --details, which this run is not.")
+    if args.max_objects is None:
+        args.max_objects = 20
+    if args.proxy_file and not os.path.isfile(args.proxy_file):
+        parser.error(f"--proxy-file {args.proxy_file!r} is not a file")
+    problem = _unwritable(args.out)
+    if problem:
+        parser.error(f"--out {args.out!r} cannot be written: {problem}")
+    if args.dump_html:
+        problem = _unwritable(args.dump_html, is_dir=True)
+        if problem:
+            parser.error(f"--dump-html {args.dump_html!r} cannot be written: {problem}")
     if args.local:
         if typed_cdp:
             parser.error("--local and --cdp-endpoint contradict each other.")
@@ -326,7 +399,7 @@ def run(args, open_session: Callable, engine: str) -> int:
                              args.out)
             return _finish_failed(args, engine, stop)
         if args.mode == "dictionaries":
-            data = lookup_flow.fetch_dictionaries(session)
+            data = lookup_flow.fetch_dictionaries(session, args)
             if not data:
                 return ow.EXIT_FETCH_FAILED
             path = f"{args.out}.json"
@@ -375,9 +448,15 @@ def _run_cadastral_rotating(args, holder, pool, solver, budget, queries,
         return lookup_flow.run_cadastral(holder[0], args, solver, budget, queries,
                                          start_index, lambda: interrupt.hit)
     outcomes = []
+    first = {}
     for offset, q in enumerate(queries):
         if interrupt.hit:
             return outcomes, "interrupted"
+        key = ra.normalise_cad_number(q)
+        if key in first:
+            # A repeat costs neither a browser on the next exit nor a solve.
+            outcomes.append(lookup_flow.repeat_of(first[key], start_index + offset, q))
+            continue
         if offset:
             if args.delay > 0:
                 # run_cadastral gets one number at a time here, so its own
@@ -412,6 +491,8 @@ def _run_cadastral_rotating(args, holder, pool, solver, budget, queries,
         got, stop = lookup_flow.run_cadastral(holder[0], args, solver, budget, [q],
                                               start_index + offset)
         outcomes.extend(got)
+        if got:
+            first[key] = got[0]
         if stop != "completed":
             return outcomes, stop
     return outcomes, "completed"

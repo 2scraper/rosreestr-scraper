@@ -146,7 +146,32 @@ class SeleniumSession:
     def captcha_value(self):
         return self._el(ra.SEL_CAPTCHA_INPUT).get_attribute("value") or ""
 
+    def captcha_image_info(self):
+        try:
+            return self.driver.execute_script(
+                "return (" + ra.CAPTCHA_IMAGE_INFO_FN + ")(arguments[0]);",
+                ra.SEL_CAPTCHA_IMAGE) or {}
+        except JavascriptException:
+            return {}
+
     def captcha_image(self):
+        # The image's own bytes first (rosreestr_api.CAPTCHA_IMAGE_BYTES_FN):
+        # an element screenshot is whatever is painted at the image's place.
+        try:
+            res = self.driver.execute_async_script(
+                "var done = arguments[arguments.length - 1];"
+                "(" + ra.CAPTCHA_IMAGE_BYTES_FN + ")(arguments[0])"
+                ".then(done, function () { done(null); });", ra.SEL_CAPTCHA_IMAGE)
+        except JavascriptException:
+            res = None
+        _, data, via = ra.decode_image_bytes(res)
+        if data:
+            logger.debug("captcha image read from the page (%s, %d bytes)", via, len(data))
+            return data
+        logger.info("The captcha image could not be read from the page; "
+                    "taking a screenshot of it instead.")
+        self.driver.execute_script("(" + ra.CENTRE_FN + ")(arguments[0]);",
+                                   ra.SEL_CAPTCHA_IMAGE)
         return self._el(ra.SEL_CAPTCHA_IMAGE).screenshot_as_png
 
     def _type(self, selector, text):
@@ -173,6 +198,8 @@ class SeleniumSession:
         return self._el(ra.SEL_SEARCH_BUTTON).is_enabled()
 
     def click_search(self):
+        # Centred first, clear of the fixed header (rosreestr_api.CENTRE_FN).
+        self.driver.execute_script("(" + ra.CENTRE_FN + ")(arguments[0]);", ra.SEL_SEARCH_BUTTON)
         self._el(ra.SEL_SEARCH_BUTTON).click()
 
     def fetch_text(self, url):

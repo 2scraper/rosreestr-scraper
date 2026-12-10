@@ -434,8 +434,12 @@ def from_args(args) -> Optional[ProxyPool]:
 # successful connect took 0.8-0.95 s. The 500's body names the cause when it
 # is a lock: "profile_locked" (seen 2026-09-29 in rosreestr-scraper's canary,
 # where two jobs shared one profile — no retry window covers that).
-CDP_CONNECT_ATTEMPTS = 3
-CDP_CONNECT_PAUSE_S = 3.0
+# In rosreestr-scraper the lock outlasted that window: on 2026-12-10 a profile
+# was still locked more than 6 s after its session closed (three attempts 3 s
+# apart failed, exit 5) and free again 20-25 s after. Five attempts 5 s apart
+# wait out ~20 s; a profile genuinely held by another run fails in ~25-60 s.
+CDP_CONNECT_ATTEMPTS = 5
+CDP_CONNECT_PAUSE_S = 5.0
 CDP_CONNECT_TIMEOUT_S = 10.0
 
 

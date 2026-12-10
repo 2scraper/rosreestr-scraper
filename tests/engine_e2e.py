@@ -35,7 +35,7 @@ for k in ("TWOCAPTCHA_KEY", "ROSREESTR_CDP_ENDPOINT", "ROSREESTR_PROXY", "ROSREE
 
 import captcha_solver  # noqa: E402
 import lookup_flow  # noqa: E402
-from mock_site import MockSite  # noqa: E402
+from mock_site import MockSite, answer_for, centre_pixel, image_number  # noqa: E402
 
 
 def main(engine: str) -> int:
@@ -48,11 +48,19 @@ def main(engine: str) -> int:
             print(f"FAIL [{engine}] {what}")
 
     with MockSite(wrong_checks=1) as site:
+        sent = []
+
         def fake_solve(key, image, **kw):
             expect(isinstance(image, bytes) and image[:4] == b"\x89PNG",
-                   "captcha_image() returned a PNG screenshot")
-            answer = urllib.request.urlopen(site.base + "/_test/answer").read().decode()
-            return captcha_solver.ImageSolution(text=answer, task_id=len(answer))
+                   "captcha_image() returned a PNG")
+            # Read the picture, as a real solver does: its colour names the
+            # image. The header, a spent image or a broken icon read wrong.
+            rgb = centre_pixel(image) if image[:4] == b"\x89PNG" else None
+            n = image_number(rgb) if rgb else None
+            live = urllib.request.urlopen(site.base + "/_test/answer").read().decode()
+            sent.append((n, rgb, answer_for(n) if n else None, live))
+            answer = answer_for(n) if n else "captcha"
+            return captcha_solver.ImageSolution(text=answer, task_id=len(sent))
 
         reports = []
         orig = lookup_flow.Solver
@@ -76,7 +84,16 @@ def main(engine: str) -> int:
         expect(rows and rows[0]["price"] == 123431740.67 and rows[0]["currency"] == "RUB",
                "cadastral value and currency read")
         expect(meta.get("captcha_rejected") == 1 and False in reports,
-               "the forced wrong check was rejected and reported")
+               "the forced wrong check was rejected and reported "
+               f"(rejected {meta.get('captcha_rejected')}; sent {sent})")
+        expect(all(n for n, *_ in sent),
+               f"every image sent to the solver was a captcha, never the header or an icon ({sent})")
+        # The forced refusal spends one right answer; every other answer
+        # read off the picture must be the live one.
+        stale = [x for x in sent if x[2] != x[3]]
+        expect(not stale, f"no stale image was sent ({stale})")
+        expect(meta.get("captcha_solves") == 3,
+               f"three paid solves: two numbers + the forced refusal (got {meta.get('captcha_solves')})")
         expect(len(site.lookups) == 2, f"exactly two lookups reached the site (got {len(site.lookups)})")
         expect(all(b.get("filterType") == "cadastral" for b in site.lookups),
                "the page's own request body was sent")
