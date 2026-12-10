@@ -37,6 +37,7 @@ redacted before it is logged.
 
 import logging
 import sys
+import time
 from urllib.parse import urlsplit
 
 import requests
@@ -51,6 +52,12 @@ API_BASE = "https://scraper.2captcha.com"
 SYNC_ENDPOINT = f"{API_BASE}/tasks/sync"
 MAX_API_TIMEOUT = 120   # the API's own cap on `timeout`
 TASK_TIMEOUT = 90
+# With `cdpurl`, every task opens its own connection to the same Scraping
+# Browser profile, and a profile takes one live connection. A task sent 0-2 s
+# after the previous one ended was answered HTTP 422 "CDP connect failed ...
+# CDP endpoint unavailable"; one sent 8-10 s after went through (manual audit,
+# 2026-12-10). So consecutive cdpurl tasks are spaced by at least this much.
+CDP_TASK_GAP_S = 10.0
 
 
 class ScraperApiSession:
@@ -67,6 +74,7 @@ class ScraperApiSession:
             raise RuntimeError("The Scraper API needs a 2Captcha key: set "
                                "TWOCAPTCHA_KEY in .env or pass --twocaptcha-key.")
         self.args = args
+        self._last_task_end = None
         parts = urlsplit(args.url)
         self.origin = f"{parts.scheme}://{parts.netloc}"
         if args.cdp_endpoint:
@@ -78,6 +86,12 @@ class ScraperApiSession:
                    "format": "json", "timeout": min(TASK_TIMEOUT, MAX_API_TIMEOUT)}
         if self.args.cdp_endpoint:
             payload["cdpurl"] = self.args.cdp_endpoint
+            if self._last_task_end is not None:
+                gap = CDP_TASK_GAP_S - (time.monotonic() - self._last_task_end)
+                if gap > 0:
+                    logger.info("Waiting %.0fs for the Scraping Browser profile to be "
+                                "released by the previous task.", gap)
+                    time.sleep(gap)
         logger.info("Scraper API task: %s", url[:160])
         try:
             resp = requests.post(SYNC_ENDPOINT, json=payload, timeout=TASK_TIMEOUT + 30,
@@ -85,6 +99,8 @@ class ScraperApiSession:
         except requests.RequestException as e:
             raise RuntimeError("Could not reach the Scraper API: "
                                + redact_secret_patterns(str(e))) from None
+        finally:
+            self._last_task_end = time.monotonic()
         debug = resp.headers.get("x-debug")
         if debug:
             logger.debug("x-debug: %s", redact_secret_patterns(debug))
@@ -111,7 +127,6 @@ class ScraperApiSession:
         return []
 
     def wait(self, seconds):
-        import time
         time.sleep(seconds)
 
     def close(self):

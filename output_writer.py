@@ -296,6 +296,25 @@ def write_run_meta(out_prefix: str, meta: dict) -> str:
     return path
 
 
+def write_last_attempt(out_prefix: str, meta: dict) -> str:
+    """Record THIS run under its own name, `<out>.last_attempt.json`.
+
+    `<out>.meta.json` describes the saved rows, so a run that saved none
+    must not replace it: the previous good output is still there and its
+    sidecar has to keep describing it. Until this file existed, such a run
+    left nothing to read — exit 5 for "no 2Captcha key" and exit 5 for "the
+    proxy is dead" looked the same to a scheduler (manual audit,
+    2026-12-07).
+
+    Written on EVERY run, successful ones included, so it is never stale:
+    when its `run_id` equals the sidecar's, the last attempt is the output
+    on disk.
+    """
+    path = f"{out_prefix}.last_attempt.json"
+    _atomic_write(path, lambda f: json.dump(meta, f, ensure_ascii=False, indent=2))
+    return path
+
+
 def run_meta(*, status: str, stop_reason: str, mode: str, engine: str,
              outcomes: List[QueryOutcome], records: int,
              queries_requested: int, duplicates_dropped: int,
@@ -456,15 +475,21 @@ def finish_run(outcomes: List[QueryOutcome], out_prefix: str, fmt: str,
     may_write_empty = allow_empty and complete
     stats: Dict[str, int] = {}
     wrote = save(merged, out_prefix, fmt, allow_empty=may_write_empty, stats=stats)
+    status = "complete" if complete else ("partial" if answered else "failed")
+    meta = run_meta(
+        status=status, stop_reason=stop_reason, mode=mode, engine=engine,
+        outcomes=outcomes, records=len(merged),
+        queries_requested=queries_requested,
+        duplicates_dropped=duplicates, address_results=address_results, spec=spec,
+        csv_cells_escaped=stats.get("csv_cells_escaped", 0),
+        files={ext: file_digest(f"{out_prefix}.{ext}")
+               for ext in ("json", "csv") if fmt in (ext, "both")} if wrote else {})
     if wrote:
-        status = "complete" if complete else ("partial" if answered else "failed")
-        write_run_meta(out_prefix, run_meta(
-            status=status, stop_reason=stop_reason, mode=mode, engine=engine,
-            outcomes=outcomes, records=len(merged), queries_requested=queries_requested,
-            duplicates_dropped=duplicates, address_results=address_results, spec=spec,
-            csv_cells_escaped=stats.get("csv_cells_escaped", 0),
-            files={ext: file_digest(f"{out_prefix}.{ext}")
-                   for ext in ("json", "csv") if fmt in (ext, "both")}))
+        write_run_meta(out_prefix, meta)
+    # Always, under its own name: see write_last_attempt.
+    path = write_last_attempt(out_prefix, meta)
+    if not wrote:
+        print(f"[i] No output saved; this run's status and reasons -> {path}")
 
     for o in outcomes:
         if not o.answered:

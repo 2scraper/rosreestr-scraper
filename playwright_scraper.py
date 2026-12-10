@@ -174,14 +174,34 @@ class PlaywrightSession:
     def captcha_value(self):
         return self.page.locator(ra.SEL_CAPTCHA_INPUT).input_value()
 
+    def captcha_image_info(self):
+        try:
+            return self.page.evaluate(ra.CAPTCHA_IMAGE_INFO_FN, ra.SEL_CAPTCHA_IMAGE) or {}
+        except PWError:
+            return {}
+
     def captcha_image(self):
+        # The image's own bytes (see rosreestr_api.CAPTCHA_IMAGE_BYTES_FN):
+        # locator.screenshot() captured the fixed header on every number
+        # after the first, because the page had scrolled to the answer.
+        _, data, via = ra.decode_image_bytes(
+            self.page.evaluate(ra.CAPTCHA_IMAGE_BYTES_FN, ra.SEL_CAPTCHA_IMAGE))
+        if data:
+            logger.debug("captcha image read from the page (%s, %d bytes)", via, len(data))
+            return data
+        logger.info("The captcha image could not be read from the page; "
+                    "taking a screenshot of it instead.")
+        self.page.evaluate(ra.CENTRE_FN, ra.SEL_CAPTCHA_IMAGE)
         return self.page.locator(ra.SEL_CAPTCHA_IMAGE).first.screenshot(timeout=10000)
 
     def set_captcha(self, text):
         self.page.locator(ra.SEL_CAPTCHA_INPUT).fill(text)
 
     def refresh_captcha(self):
-        self.page.get_by_text(ra.CAPTCHA_REFRESH_TEXT).first.click()
+        link = self.page.get_by_text(ra.CAPTCHA_REFRESH_TEXT).first
+        # Centred first: see rosreestr_api.CENTRE_FN (the fixed header).
+        link.evaluate("(e) => e.scrollIntoView({block: 'center', inline: 'center'})")
+        link.click()
 
     def set_query(self, text):
         box = self.page.locator(ra.SEL_QUERY)
@@ -194,6 +214,9 @@ class PlaywrightSession:
     def click_search(self):
         # force: a disabled button is a no-op click, as in the other two
         # drivers, rather than a 10 s wait and an exception (engine parity).
+        # force also skips the check that nothing covers the button, so it
+        # is centred first, clear of the fixed header (rosreestr_api.CENTRE_FN).
+        self.page.evaluate(ra.CENTRE_FN, ra.SEL_SEARCH_BUTTON)
         self.page.locator(ra.SEL_SEARCH_BUTTON).click(timeout=10000, force=True)
 
     def fetch_text(self, url):

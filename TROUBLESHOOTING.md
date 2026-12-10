@@ -20,16 +20,21 @@ rely on its exits either.
 - `ROSREESTR_PROXY` — a 2Captcha proxy login with `-region-ru`, used with
   `--local` (or on its own, with no endpoint set).
 
-### …and the exit is already Russian
+### …and the credentials already ask for a Russian exit
 
-    This run's exit is already Russian, and lk.rosreestr.ru still did not answer through it ...
+    This run's credentials ask for a Russian exit, and lk.rosreestr.ru still did not answer through it ...
 
-**Cause:** that exit is failing — the setting is right. On 2026-09-29 the
+**Cause:** that exit is failing, or it is not actually in Russia. The
+message reads the country from the endpoint's or the proxy's LOGIN, which is
+a request, not a measurement: on 2026-12-10 Browser API profiles created
+with `country-ru` left from the United States, while a `country-ru` profile
+taken from the dashboard left from Russia. Check the exit's real country
+(for example, open an IP-geolocation page through the same profile). On 2026-09-29 the
 Scraping Browser's `country-ru` exit connected and authenticated
 (`Captcha.setAutoSolve enabled`) and then timed out on the site — at 16:32
 UTC from a GitHub runner and at 16:36 from this Mac, after working at 15:49
-— while a `-region-ru` proxy reached the same page at 16:38. The message reads the
-country from the endpoint's or the proxy's LOGIN, never from the password.
+— while a `-region-ru` proxy reached the same page at 16:38. The password is
+never read for the country.
 
 **Fix:** retry later, or switch transport for now — `--local` with
 `ROSREESTR_PROXY`, or the endpoint if the proxy is the one failing. The
@@ -46,8 +51,11 @@ The Scraping Browser refused the WebSocket upgrade. Seen on every connect
 from 12:15 to 12:17 (local time) on 2026-09-29, starting right after a run on
 the same profile had ended; the next attempt, at 12:27, succeeded.
 One profile (`pid-`) holds one live connection. A sibling repo measured the
-lock lasting 1.6–1.9 s after a clean disconnect (2026-09-24); here
-the refusals went on for minutes, so a short retry does not always ride it out. The engines try 3 times, 3 s apart; a
+lock lasting 1.6–1.9 s after a clean disconnect (2026-09-24); here it lasted
+longer — on 2026-12-10 a profile was still locked more than 6 s after its
+session closed and free again 20–25 s after — and once (2026-09-29) the
+refusals went on for minutes, so a short retry does not always ride it out.
+The engines try 5 times, 5 s apart (until 2026-12: 3 times, 3 s apart); a
 401 (expired credentials) is not retried. If it persists, wait a few minutes or use another `pid`. The profile's
 credentials also expire (how long they last has not been measured here; a
 401 is the signal) — take fresh ones from the dashboard.

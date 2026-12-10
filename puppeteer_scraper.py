@@ -253,8 +253,26 @@ class PuppeteerSession:
     def captcha_value(self):
         return self._run(self.page.evaluate(_VALUE_JS, ra.SEL_CAPTCHA_INPUT)) or ""
 
+    def captcha_image_info(self):
+        try:
+            return self._run(self.page.evaluate(ra.CAPTCHA_IMAGE_INFO_FN,
+                                                ra.SEL_CAPTCHA_IMAGE)) or {}
+        except (NetworkError, PageError):
+            return {}
+
     def captcha_image(self):
+        # The image's own bytes first (rosreestr_api.CAPTCHA_IMAGE_BYTES_FN):
+        # a screenshot is whatever is painted at the image's place.
+        _, data, via = ra.decode_image_bytes(self._run(
+            self.page.evaluate(ra.CAPTCHA_IMAGE_BYTES_FN, ra.SEL_CAPTCHA_IMAGE)))
+        if data:
+            logger.debug("captcha image read from the page (%s, %d bytes)", via, len(data))
+            return data
+        logger.info("The captcha image could not be read from the page; "
+                    "taking a screenshot of it instead.")
+
         async def shot():
+            await self.page.evaluate(ra.CENTRE_FN, ra.SEL_CAPTCHA_IMAGE)
             for sel in ra.SEL_CAPTCHA_IMAGE.split(","):
                 el = await self.page.querySelector(sel.strip())
                 if el:
@@ -287,6 +305,8 @@ class PuppeteerSession:
         return bool(self._run(self.page.evaluate(_ENABLED_JS, ra.SEL_SEARCH_BUTTON)))
 
     def click_search(self):
+        # Centred first, clear of the fixed header (rosreestr_api.CENTRE_FN).
+        self._run(self.page.evaluate(ra.CENTRE_FN, ra.SEL_SEARCH_BUTTON))
         self._run(self.page.click(ra.SEL_SEARCH_BUTTON))
 
     def fetch_text(self, url):

@@ -387,9 +387,19 @@ class FakeSite:
 
     needs_form = True
 
-    def __init__(self, known=(KN,), autosolve=False, autosolve_fills=False, typing=False):
+    def __init__(self, known=(KN,), autosolve=False, autosolve_fills=False, typing=False,
+                 show_lag=0.0, first_ready_at=0.0):
         self.net, self.n = [], 0
         self.image, self.spent = 1, False
+        # What the page SHOWS can trail what the server issued: the XHR ends
+        # (and the hook records it) before img.src changes and decodes.
+        # `show_lag` seconds of fake time after each new image, the old one
+        # is still on screen; for `first_ready_at` seconds from now nothing
+        # has loaded (a broken-image icon). The suite's clock is shared, so
+        # both are relative to the moment the site is made.
+        self.show_lag, self.first_ready_at = show_lag, _FAKE_NOW[0] + first_ready_at
+        self.shown, self._due = 1, None
+        self.sent_images = []
         self.cap = self.query = ""
         self.known = set(known)
         self.autosolve, self.autosolve_events = autosolve, []
@@ -399,6 +409,18 @@ class FakeSite:
     def _push(self, u, s, body=None):
         self.n += 1
         self.net.append({"n": self.n, "u": u, "s": s, "body": body})
+        if u.endswith("/captcha.png"):
+            self._due = (self.image, _FAKE_NOW[0] + self.show_lag)
+            self._settle()
+
+    def _settle(self):
+        if self._due and _FAKE_NOW[0] >= self._due[1]:
+            self.shown, self._due = self._due[0], None
+
+    def captcha_image_info(self):
+        self._settle()
+        ready = _FAKE_NOW[0] >= self.first_ready_at
+        return {"src": f"blob:img{self.shown}" if ready else "", "ready": ready}
 
     def open_service(self):
         self._push("/account-back/captcha.png", 200)
@@ -419,7 +441,13 @@ class FakeSite:
         return self.cap
 
     def captcha_image(self):
-        return f"img{self.image}".encode()
+        self._settle()
+        if _FAKE_NOW[0] < self.first_ready_at:
+            data = b"broken-image-icon"
+        else:
+            data = f"img{self.shown}".encode()
+        self.sent_images.append(data.decode())
+        return data
 
     def set_captcha(self, text):
         self.cap = text
@@ -499,8 +527,8 @@ class FakeSolver:
 _last_meta_path = [None]
 
 
-def run_fake(argv, site, solver, key="k" * 32):
-    extra = ["--out", os.path.join(tempfile.mkdtemp(), "o"), "--retry-delay", "0"]
+def run_fake(argv, site, solver, key="k" * 32, out=None):
+    extra = ["--out", out or os.path.join(tempfile.mkdtemp(), "o"), "--retry-delay", "0"]
     if "--delay" not in argv:          # a test that sets its own delay keeps it
         extra += ["--delay", "0"]
     if key:
@@ -672,6 +700,164 @@ def check_flow_on_measured_behaviour():
     eq("...and buys nothing", sol.calls, 0)
 
 
+def _load_json(path):
+    """The file's JSON, or {} when it is not there (a check then fails, the
+    group goes on)."""
+    return json.load(open(path)) if os.path.exists(path) else {}
+
+
+def check_manual_audit_2026_12():
+    print("\n[manual audit 2026-12-06/07/10]")
+    K2 = "77:01:0001044:2981"
+
+    # #2: the hook records captcha.png before img.src changes. Reading on the
+    # network event sent the SPENT image, and the site refused a right answer.
+    site, sol = FakeSite(known=(KN, K2), show_lag=1.0), FakeSolver()
+    rc, m = run_fake(["--cad-number", KN, "--cad-number", K2], site, sol)
+    eq("#2 a new image that is shown late: never solved stale, one solve per number",
+       (rc, m["captcha_rejected"], sol.calls, m["records"]), (0, 0, 2, 2))
+    eq("...each image sent once", len(site.sent_images), len(set(site.sent_images)))
+
+    # #5: the first image read before it loaded = a broken-image icon, paid for.
+    site, sol = FakeSite(first_ready_at=2.0), FakeSolver()
+    rc, m = run_fake(["--cad-number", KN], site, sol)
+    eq("#5 an image still loading is waited for, not paid for",
+       (rc, m["captcha_rejected"], sol.calls), (0, 0, 1))
+    check("...the broken-image icon never went to 2Captcha",
+          "broken-image-icon" not in site.sent_images)
+
+    site, sol = FakeSite(first_ready_at=1e9), FakeSolver()
+    rc, m = run_fake(["--cad-number", KN], site, sol)
+    eq("#5 an image that never loads: nothing bought, exit 5", (rc, sol.calls), (EXIT_FETCH_FAILED, 0))
+    la = _load_json(_last_meta_path[0].replace(".meta.json", ".last_attempt.json"))
+    eq("...and the reason is named", [f["reason"] for f in la.get("queries_failed", [])],
+       ["captcha_image_not_loaded"])
+
+    # #4: a number given twice was looked up, and paid for, twice.
+    site, sol = FakeSite(), FakeSolver()
+    rc, m = run_fake(["--cad-number", KN, "--cad-number", KN], site, sol)
+    eq("#4 a repeated number: one lookup, one solve, one row, complete",
+       (rc, site.clicks, sol.calls, m["records"], m["status"]), (0, 1, 1, 1, "complete"))
+    d = tempfile.mkdtemp()
+    inp = os.path.join(d, "in.txt")
+    open(inp, "w", encoding="utf-8").write(f"{KN}\n{K2}\n{KN}\n")
+    site, sol = FakeSite(known=(KN, K2)), FakeSolver()
+    rc, m = run_fake(["--input", inp], site, sol)
+    eq("#4 ...in --input too, and every input position is still accounted for",
+       (rc, sol.calls, m["queries_attempted"], m["queries_answered"]), (0, 2, 3, 3))
+
+    # #3: an unwritable --out paid for the lookup, then died on the write.
+    blocker = os.path.join(d, "a-file")
+    open(blocker, "w").close()
+    check("#3 --out under a FILE is refused before anything runs (exit 2)",
+          _refused(["--cad-number", KN, "--out", os.path.join(blocker, "x", "o")]))
+    ro = os.path.join(d, "ro")
+    os.mkdir(ro)
+    os.chmod(ro, 0o500)
+    try:
+        if os.access(ro, os.W_OK):
+            skip("#3 --out in a read-only directory", "running as root: every directory is writable")
+        else:
+            check("#3 --out in a read-only directory is refused (exit 2)",
+                  _refused(["--cad-number", KN, "--out", os.path.join(ro, "new", "o")]))
+            check("#3 ...and so is --dump-html there",
+                  _refused(["--cad-number", KN, "--dump-html", os.path.join(ro, "dump")]))
+    finally:
+        os.chmod(ro, 0o700)
+    check("#3 a missing but creatable --out directory is fine",
+          not _refused(["--cad-number", KN, "--out", os.path.join(d, "new", "deeper", "o")]))
+
+    # #6
+    check("#6 --proxy-file that does not exist: exit 2, not a traceback",
+          _refused(["--cad-number", KN, "--proxy-file", os.path.join(d, "missing.txt")]))
+
+    # #7: an explicit empty value outranks the environment.
+    a = _parse(["--cad-number", KN, "--twocaptcha-key", "", "--out", os.path.join(d, "o")],
+               {"TWOCAPTCHA_KEY": "e" * 32})
+    eq("#7 --twocaptcha-key \"\" means no key, whatever TWOCAPTCHA_KEY holds",
+       a.twocaptcha_key, None)
+    a = _parse(["--cad-number", KN, "--out", os.path.join(d, "o")], {"TWOCAPTCHA_KEY": "e" * 32})
+    eq("#7 ...and without it the environment's key is still used", a.twocaptcha_key, "e" * 32)
+
+    # #8
+    check("#8 the default scan list has no page Chrome cannot open (rosreestr.gov.ru)",
+          not any("rosreestr.gov.ru" in u for u in cli.SCAN_URLS))
+
+    # #9: flags another mode would silently ignore.
+    for argv in (["--mode", "address", "--address", "x", "--cad-number", KN],
+                 ["--mode", "address", "--address", "x", "--input", inp],
+                 ["--cad-number", KN, "--details"],
+                 ["--cad-number", KN, "--list-kind", "FLAT"],
+                 ["--cad-number", KN, "--address", "x"],
+                 ["--mode", "address", "--address", "x", "--max-objects", "3"],
+                 ["--mode", "dictionaries", "--cad-number", KN],
+                 ["--mode", "dictionaries", "--scan-url", "https://example.test/"],
+                 ["--cad-number", KN, "--url", "ftp://x"],
+                 ["--cad-number", KN, "--url", "not a url"]):
+        check(f"#9 refused (exit 2): {' '.join(argv)}", _refused(argv + ["--out", os.path.join(d, "o")]))
+    for argv in (["--mode", "address", "--address", "x", "--details", "--max-objects", "3"],
+                 ["--mode", "address", "--address", "x", "--list-kind", "FLAT"],
+                 ["--mode", "scan", "--scan-url", "https://example.test/"],
+                 ["--mode", "dictionaries"]):
+        check(f"#9 still accepted: {' '.join(argv)}", not _refused(argv + ["--out", os.path.join(d, "o")]))
+
+    # #10: a run that wrote nothing still says why, under its own name, and
+    # leaves the good output's sidecar alone.
+    out = os.path.join(tempfile.mkdtemp(), "o")
+    rc, good = run_fake(["--cad-number", KN], FakeSite(), FakeSolver(), out=out)
+    rc, m = run_fake(["--cad-number", KN], FakeSite(), FakeSolver(), key=None, out=out)
+    eq("#10 no key: exit 5", rc, EXIT_FETCH_FAILED)
+    eq("#10 ...the good run's .meta.json is untouched", m["run_id"], good["run_id"])
+    la = _load_json(out + ".last_attempt.json")
+    eq("#10 ...and .last_attempt.json names the cause",
+       (la.get("status"), [f["reason"] for f in la.get("queries_failed", [])]),
+       ("failed", ["captcha_no_key"]))
+    rc, m = run_fake(["--cad-number", KN], FakeSite(), FakeSolver(), out=out)
+    eq("#10 a successful run's last attempt IS its sidecar",
+       _load_json(out + ".last_attempt.json").get("run_id"), m["run_id"])
+
+    # #12: one attempt per dictionary lost some to a transient failure.
+    class Flaky(FakeSite):
+        tries = {}
+
+        def fetch_text(self, url):
+            n = self.tries[url] = self.tries.get(url, 0) + 1
+            if n == 1:
+                return None, None
+            return 200, json.dumps([{"code": "1", "value": "x"}])
+    site = Flaky()
+    t0 = _FAKE_NOW[0]
+    rc, m = run_fake(["--mode", "dictionaries", "--delay", "2"], site, FakeSolver())
+    eq("#12 a dictionary that failed once is retried (--retries): 5 of 5, exit 0", rc, 0)
+    check("#12 ...with --delay between dictionaries", _FAKE_NOW[0] - t0 >= 2 * (len(ra.DICTIONARIES) - 1))
+
+    import scraper_api_client as sac
+    sleeps, clock = [], [100.0]
+
+    class Resp:
+        status_code, headers, text = 200, {}, ""
+
+        def json(self):
+            return {"status": "ok", "http_code": 200, "body": "{}"}
+    orig = (sac.requests.post, sac.time.sleep, sac.time.monotonic)
+    sac.requests.post = lambda *a, **k: Resp()
+    sac.time.sleep = lambda s: (sleeps.append(s), clock.__setitem__(0, clock[0] + s))
+    sac.time.monotonic = lambda: clock[0]
+    try:
+        import argparse
+        ns = argparse.Namespace(twocaptcha_key="k" * 32, url=ra.PAGE_URL,
+                                cdp_endpoint="ws://u-country-ru-pid-1:" + "p@h:9222")
+        sess = sac.ScraperApiSession(ns, None)
+        sess.fetch_text("/a"); sess.fetch_text("/b")
+        ns.cdp_endpoint = None
+        sess2 = sac.ScraperApiSession(ns, None)
+        sess2.fetch_text("/a"); n_plain = len(sleeps); sess2.fetch_text("/b")
+    finally:
+        sac.requests.post, sac.time.sleep, sac.time.monotonic = orig
+    eq("#12 back-to-back cdpurl tasks on one profile are spaced", sleeps[:1], [sac.CDP_TASK_GAP_S])
+    eq("#12 ...and tasks without cdpurl are not", len(sleeps), n_plain)
+
+
 def check_budget_has_one_gate():
     print("\n[the paid-solve budget]")
     # "A cap that nothing enforces is a bill": every paid call site must sit
@@ -787,6 +973,24 @@ def check_rotation_survives_a_failed_launch():
        (rc, meta["records"], [f["reason"] for f in meta["queries_failed"]]),
        (EXIT_PARTIAL, 1, ["browser_start_failed"]))
     eq("and the first session was closed exactly once", len(closed), 1)
+
+    # Audit #4 under per-page rotation: a repeat opens no browser, buys nothing.
+    with redirect_stdout(io.StringIO()):
+        args = cli.parse_args("test", "", ["--cad-number", KN, "--cad-number", KN,
+                                           "--proxy-file", tmp, "--proxy-rotate", "per-page",
+                                           "--twocaptcha-key", "k" * 32, "--delay", "0",
+                                           "--out", os.path.join(tempfile.mkdtemp(), "o")])
+    opened.clear()
+    sol = FakeSolver()
+    lookup_flow.Solver = lambda api_key: orig(api_key=api_key, solve_image=sol.solve_image, report=sol.report)
+    try:
+        with redirect_stdout(io.StringIO()):
+            rc = cli.run(args, lambda a, p: (opened.append(1), FakeSite())[1], "test")
+    finally:
+        lookup_flow.Solver = orig
+    meta = json.load(open(args.out + ".meta.json"))
+    eq("#4 per-page rotation: a repeated number opens no second browser and buys nothing",
+       (rc, len(opened), sol.calls, meta["queries_answered"]), (0, 1, 1, 2))
 
 
 def check_engine_without_cdp():
@@ -1036,8 +1240,13 @@ def check_exit_advice():
         lg.removeHandler(h); lg.setLevel(level)
     eq("the stop reason does not depend on the advice", (stop_ru, stop_none),
        ("page_load_failed", "page_load_failed"))
-    check("a Russian exit is told the EXIT is failing, not to use a Russian exit",
-          any("already Russian" in m for m in ru) and not any("Use a Russian exit" in m for m in ru))
+    check("a run that ASKS for a Russian exit is not told to use one",
+          any("ask for a Russian exit" in m for m in ru) and not any("Use a Russian exit" in m for m in ru))
+    # The country comes from the login, not from the exit: a country-ru
+    # profile was seen leaving from the US (manual audit, 2026-12-10).
+    check("...and is not told the exit IS Russian — that was never checked",
+          not any("already Russian" in m for m in ru)
+          and any("does not check where traffic leaves" in m for m in ru))
     check("an exit of unknown country still gets the use-a-Russian-exit advice",
           any("Use a Russian exit" in m for m in other))
     tree = ast.parse(open(os.path.join(REPO, "cli.py"), encoding="utf-8").read())
@@ -1367,6 +1576,9 @@ def check_shipped_javascript_parses():
         "INJECT_TOKEN_FN": "(" + captcha_solver.INJECT_TOKEN_FN + ")",
         "INJECT_TOKEN_BODY": "function f(){" + captcha_solver.INJECT_TOKEN_BODY + "}",
         "fingerprint init script": fingerprint_client.playwright_init_script({}),
+        "CAPTCHA_IMAGE_INFO_FN": "(" + ra.CAPTCHA_IMAGE_INFO_FN + ")",
+        "CAPTCHA_IMAGE_BYTES_FN": "(" + ra.CAPTCHA_IMAGE_BYTES_FN + ")",
+        "CENTRE_FN": "(" + ra.CENTRE_FN + ")",
     }
     for mod, prefix in (("puppeteer_scraper", "_"), ("selenium_scraper", "_")):
         src = open(os.path.join(REPO, f"{mod}.py"), encoding="utf-8").read()
@@ -1602,6 +1814,7 @@ def main(argv=None) -> int:
               check_page_recognition, check_exit_codes, check_csv_safety, check_output_file_modes,
               check_no_private_citations,
               check_flow_on_measured_behaviour, check_audit_2026_09_29, check_exit_advice,
+              check_manual_audit_2026_12,
               check_budget_has_one_gate,
               check_cli_contract, check_rotation_survives_a_failed_launch,
               check_engine_without_cdp, check_engines_share_one_cli, check_env_contract,

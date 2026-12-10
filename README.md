@@ -133,7 +133,10 @@ default `rosreestr_objects`):
 
 * `rosreestr_objects.json` and `rosreestr_objects.csv` — one row per object;
 * `rosreestr_objects.meta.json` — status, the queries not found or failed,
-  `captcha_solves`, `captcha_cost` and `captcha_rejected`.
+  `captcha_solves`, `captcha_cost` and `captcha_rejected`;
+* `rosreestr_objects.last_attempt.json` — the same record for the most recent
+  run, written on every run. A run that saved no rows leaves the previous
+  output and its `.meta.json` alone, and says why it failed here.
 
 If the run does not end with exit 0:
 
@@ -276,8 +279,10 @@ python3 playwright_scraper.py --mode scan
 python3 scraper_api_client.py --mode address --address "Москва, ул. Тверская, д. 13"
 ```
 
-Output: `<out>.json`, `<out>.csv` and `<out>.meta.json` (default `--out
-rosreestr_objects`).
+Output: `<out>.json`, `<out>.csv`, `<out>.meta.json` and
+`<out>.last_attempt.json` (default `--out rosreestr_objects`). The output
+directory is checked before a browser starts: one that cannot be written is
+exit 2, not a lookup paid for and then lost.
 
 ### The nine object kinds
 
@@ -291,10 +296,12 @@ which a lookup returns: Земельный участок, Здание, Пом�
 | Flag | Default | |
 |---|---|---|
 | `--mode` | `cadastral` | `cadastral` · `address` · `dictionaries` · `scan` |
-| `--cad-number` / `--input` | | the numbers to look up (repeatable / a file) |
+| `--cad-number` / `--input` | | the numbers to look up (repeatable / a file); a number given twice is looked up and paid for once |
 | `--address` | | for `--mode address` (repeatable) |
 | `--list-kind` | all | `OKS` / `FLAT` / `PARCEL` — the site's own label; filtered here, see below |
 | `--details`, `--max-objects` | off, 20 | full records for the objects an address lists |
+| `--scan-url` | | an extra page for `--mode scan` (repeatable) |
+| `--twocaptcha-key` | `TWOCAPTCHA_KEY` | an empty value (`--twocaptcha-key ""`) means no key for this run; the same goes for `--cdp-endpoint ""` and `--proxy ""` |
 | `--captcha-attempts` | 3 | paid solves per record before giving up |
 | `--max-solves` | queries × attempts | a hard cap on paid solves for the whole run |
 | `--autosolve-wait` | 15 | seconds the Scraping Browser's auto-solve gets first |
@@ -306,6 +313,9 @@ which a lookup returns: Земельный участок, Здание, Пом�
 | `--headless` / `--headful`, `--dump-html DIR`, `--allow-empty`, `--format` | | |
 
 Every engine takes exactly the same flags — they are built by one parser.
+A flag the chosen mode would ignore (`--cad-number` with `--mode address`,
+`--details` outside it, `--scan-url` outside `--mode scan`, ...) and a
+`--url` that is not http(s) are refused with exit 2.
 
 ## How a captcha is answered
 
@@ -320,6 +330,14 @@ Every engine takes exactly the same flags — they are built by one parser.
 3. **The site checks the answer itself** (`GET /account-back/captcha/{text}`,
    200 or 403). A refused answer is reported (`reportIncorrect`), a fresh
    image is solved — up to `--captcha-attempts`, never past `--max-solves`.
+
+The image sent to 2Captcha is the image's own bytes, read from the page
+(its `blob:` URL, or a canvas if the page has revoked it), not a screenshot:
+after a lookup the page scrolls to the answer, and a screenshot of the
+image's box captured the site's fixed header instead. An image is sent only
+once it has fully loaded and only if no answer was bought for it already —
+the page shows the next image a moment after fetching it, and reading it on
+the fetch sent the spent one.
 
 The sidecar records `captcha_solves` (image tasks 2Captcha accepted — a task
 it refused, e.g. for a zero balance, is not counted), `captcha_cost` (summed
@@ -371,12 +389,14 @@ A sample cut from real runs: [`sample_output.json`](sample_output.json) /
 | `0` | every query answered (some may be "no such object" — listed in `queries_not_found`) |
 | `2` | bad usage |
 | `3` | blocked: the captcha kept being refused, or the site refused the request |
-| `5` (no key / cap) | a lookup needed a paid captcha and there was no 2Captcha key, or `--max-solves` was already spent: the site refused nothing, so this is not exit 3 (`queries_failed` names `captcha_no_key` / `captcha_budget_exhausted`; with some rows the run is `6`) |
+| `5` (no key / cap) | a lookup needed a paid captcha and there was no 2Captcha key, or `--max-solves` was already spent: the site refused nothing, so this is not exit 3 (`queries_failed` in `<out>.last_attempt.json` names `captcha_no_key` / `captcha_budget_exhausted`; with some rows the run is `6`) |
 | `4` | every query answered "no such object" (or nothing of the `--list-kind` asked); nothing written (`--allow-empty` to write an empty table) |
 | `5` | nothing obtained — no Russian exit, a dead proxy, the browser never started, or an answer that was not the site's contract (an error object, a non-2xx status, records without a cadastral number) |
 | `6` | partial: some answered, some failed (`queries_failed`, by input position and reason) |
 
-A run that obtains nothing never overwrites a previous good output.
+A run that obtains nothing never overwrites a previous good output or its
+`.meta.json`; its own status and `queries_failed` are in
+`<out>.last_attempt.json`, which every run writes.
 
 ## Traps that look like bugs
 
@@ -393,10 +413,15 @@ A run that obtains nothing never overwrites a previous good output.
   what `--captcha-attempts` is for; exit 3 means every attempt failed.
 - **The Scraping Browser may answer HTTP 500 for a few minutes** right after
   a run on the same profile (one live connection per `pid`); the engines
-  try 3 times, 3 s apart. Profile credentials also expire — take fresh ones.
-- **`rosreestr.gov.ru` closed the connection** (`ERR_CONNECTION_CLOSED`) on
-  every page `--mode scan` tried through the Scraping Browser's Russian exit,
-  while `lk.rosreestr.ru` answered. `/login` redirects to Gosuslugi.
+  try 5 times, 5 s apart. Profile credentials also expire — take fresh ones.
+- **`rosreestr.gov.ru` pages never load in `--mode scan`**, so they are no
+  longer in its default list (the service page and `/login` are; `/login`
+  redirects to Gosuslugi). Through the Scraping Browser's Russian exit every
+  one closed the connection (`ERR_CONNECTION_CLOSED`, 2026-09-29); through a
+  Russian residential proxy every one failed with
+  `ERR_CERT_AUTHORITY_INVALID` (2026-12-07): the host's certificate chains
+  to the Russian Trusted Root CA, which Chrome does not trust. Add one with
+  `--scan-url` to check again.
 
 More in [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 
@@ -426,6 +451,10 @@ More in [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
   to the page session that showed it; a Scraper API task has no session. Its
   own exits reached the site for a tiny request and timed out on the address
   search (twice), so it is routed through your Scraping Browser via `cdpurl`.
+  Each task then opens its own connection to that profile, and a task sent
+  within ~2 s of the previous one was answered HTTP 422 "CDP endpoint
+  unavailable" (2026-12-10), so tasks on one profile are spaced 10 s apart
+  and each dictionary is retried like an address (`--retries`).
 
 ## What the paid products buy you here
 

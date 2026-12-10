@@ -102,6 +102,79 @@ SEL_CAPTCHA_IMAGE = "img[alt='captcha'], img[class*='captcha-content-img']"
 # The refresh link has no id; its text is the stable part.
 CAPTCHA_REFRESH_TEXT = "Обновить картинку"
 
+# Which image the page is SHOWING, and whether it has finished loading:
+# {src, ready}. The network hook records captcha.png when the XHR ends, but
+# the page sets img.src a moment later and the browser decodes it later
+# still — so "an image arrived" is not "the image on screen changed". Read
+# before then, the old (spent) image or a broken-image icon went to 2Captcha
+# (manual audit, 2026-12-07). An arrow function; Selenium wraps it.
+CAPTCHA_IMAGE_INFO_FN = r"""(sel) => {
+  const img = document.querySelector(sel);
+  if (!img) return {src: null, ready: false};
+  return {src: img.currentSrc || img.src || '',
+          ready: !!(img.complete && img.naturalWidth > 0)};
+}"""
+
+# The image's own bytes, without a screenshot: {src, via, b64} or null.
+# A screenshot of the element is whatever is painted at its place — after a
+# lookup the page has scrolled to the answer and Playwright scrolls the image
+# back only as far as the viewport's edge, under the site's fixed header, so
+# 2Captcha was sent the header's "КОНТАКТЫ" (manual audit, 2026-12-06).
+#   1. src is blob:/data: (it is, on the real page): fetch it — the exact
+#      bytes the server sent, and a blob: URL is local, so this asks the
+#      site for nothing (a GET of captcha.png would issue a NEW captcha);
+#   2. the page revoked the blob: draw the decoded image on a canvas;
+#   3. neither: null, and the engine falls back to a screenshot.
+CAPTCHA_IMAGE_BYTES_FN = r"""async (sel) => {
+  const img = document.querySelector(sel);
+  if (!img || !img.complete || !(img.naturalWidth > 0)) return null;
+  const src = img.currentSrc || img.src || '';
+  if (/^(blob|data):/.test(src)) {
+    try {
+      const r = await fetch(src);
+      const b = new Uint8Array(await r.arrayBuffer());
+      if (b.length) {
+        let s = '';
+        for (let i = 0; i < b.length; i += 0x8000)
+          s += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000));
+        return {src: src, via: 'blob', b64: btoa(s)};
+      }
+    } catch (e) {}
+  }
+  try {
+    const c = document.createElement('canvas');
+    c.width = img.naturalWidth; c.height = img.naturalHeight;
+    c.getContext('2d').drawImage(img, 0, 0);
+    return {src: src, via: 'canvas', b64: c.toDataURL('image/png').split(',')[1]};
+  } catch (e) {}
+  return null;
+}"""
+
+# Centre an element in the viewport before a screenshot or a mouse click on
+# it. Playwright scrolls an element only as far as the viewport's edge, and
+# this page has a FIXED header there: the image's screenshot was the header,
+# and a click meant for the search button landed on the header and sent
+# nothing (manual audit 2026-12-06; the click reproduced on the mock site).
+CENTRE_FN = r"""(sel) => {
+  const el = document.querySelector(sel);
+  if (el) el.scrollIntoView({block: 'center', inline: 'center'});
+  return !!el;
+}"""
+
+
+def decode_image_bytes(res) -> Tuple[Optional[str], Optional[bytes], Optional[str]]:
+    """(src, bytes, via) from CAPTCHA_IMAGE_BYTES_FN's result; (None, None, None)
+    when it had nothing to give."""
+    import base64
+    if not isinstance(res, dict) or not res.get("b64"):
+        return None, None, None
+    try:
+        data = base64.b64decode(res["b64"])
+    except (ValueError, TypeError):
+        return None, None, None
+    return res.get("src"), (data or None), res.get("via")
+
+
 def codes() -> Dict[str, Dict[str, str]]:
     """The code dictionaries snapshot: {NAME: {code: label}}."""
     from rosreestr_codes import CODES
